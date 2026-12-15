@@ -15,16 +15,15 @@
 		<Title>linker</Title>
 		<Authors>snltty</Authors>
 		<Company>snltty</Company>
-		<Description>1. 2026-10-20 14:47:00
-2. 去除linux创建网卡的ifconfig依赖
-3. 修复可能的虚拟网卡读取数据包导致的CPU100%问题</Description>
+		<Description>1. 2026-12-15 09:54:00
+1. 优化发现协议桥接，我现在天天异地adb调试app</Description>
 		<Copyright>snltty</Copyright>
 		<PackageProjectUrl>https://github.com/snltty/linker</PackageProjectUrl>
 		<RepositoryUrl>https://github.com/snltty/linker</RepositoryUrl>
 		<PackageReleaseNotes>linker</PackageReleaseNotes>
-		<Version>2.0.21</Version>
-		<AssemblyVersion>2.0.21</AssemblyVersion>
-		<FileVersion>2.0.21</FileVersion>
+		<Version>2.0.22</Version>
+		<AssemblyVersion>2.0.22</AssemblyVersion>
+		<FileVersion>2.0.22</FileVersion>
 		<DelaySign>False</DelaySign>
 
 		<JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
