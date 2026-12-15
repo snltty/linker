@@ -34,7 +34,9 @@ namespace linker.discovery
         private readonly bool _receiveLanResponsesOnForwardSockets;
         private readonly DiscoveryProtocolRecentPacketCache _sentToLan = new(TimeSpan.FromSeconds(2));
         private readonly DiscoveryProtocolRecentPacketCache _sentToTun = new(TimeSpan.FromSeconds(2));
+        private readonly SemaphoreSlim _lanSendGate = new(1, 1);
         private Task? _receiveTask;
+        private Task? _tunReceiveTask;
         private volatile bool _disposed;
 
         public DiscoveryRelaySession(
@@ -124,6 +126,9 @@ namespace linker.discovery
         public void Start(CancellationToken cancellationToken)
         {
             _receiveTask = Task.Run(() => RunReceiveAsync(cancellationToken), CancellationToken.None);
+            // _tunSendSocket 绑在 tunIp:协议端口 上，会把 TUN 侧回来的应答从共享 socket 抢走，
+            // 必须自己也收，否则应答直接丢失。
+            _tunReceiveTask = Task.Run(() => RunTunSendReceiveAsync(cancellationToken), CancellationToken.None);
         }
 
         public void AddTasks(List<Task> tasks)
@@ -131,6 +136,11 @@ namespace linker.discovery
             if (_receiveTask is not null)
             {
                 tasks.Add(_receiveTask);
+            }
+
+            if (_tunReceiveTask is not null)
+            {
+                tasks.Add(_tunReceiveTask);
             }
 
             foreach (LanInterface lan in _lanInterfaces)
@@ -229,6 +239,65 @@ namespace linker.discovery
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 RaiseError("receive", IPAddress.Any, null, ex);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+
+        // TUN 侧设备对转发过去的查询的应答，会回到 _tunSendSocket 绑定的 tunIp:协议端口，
+        // 这个循环负责把这些应答再反射到 LAN。
+        private async Task RunTunSendReceiveAsync(CancellationToken cancellationToken)
+        {
+            byte[] rented = ArrayPool<byte>.Shared.Rent(65535);
+            var keys = new List<string>(4);
+
+            try
+            {
+                while (!cancellationToken.IsCancellationRequested)
+                {
+                    SocketReceiveFromResult result;
+                    try
+                    {
+                        result = await _tunSendSocket
+                            .ReceiveFromAsync(rented.AsMemory(0, 65535), SocketFlags.None, AnyEndpoint, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (IsExpectedStop(ex, cancellationToken))
+                    {
+                        break;
+                    }
+
+                    if (result.RemoteEndPoint is not IPEndPoint remote ||
+                        remote.AddressFamily != AddressFamily.InterNetwork ||
+                        result.ReceivedBytes == 0)
+                    {
+                        continue;
+                    }
+
+                    ReadOnlyMemory<byte> packet = rented.AsMemory(0, result.ReceivedBytes);
+                    ulong hash = DiscoveryProtocolPacketHash.Compute(packet.Span);
+                    // 同一个包也可能从共享 _socket 收到，已反射过的就不再发一次。
+                    if (IsOwnTunEcho(remote, hash) || _sentToLan.Contains(hash))
+                    {
+                        continue;
+                    }
+
+                    RaisePacketTrace("tun-receive", _tunIp, remote, null, packet.Length, "received discovery packet on TUN protocol socket");
+                    try
+                    {
+                        await RelayTunToLanAsync(remote, packet, hash, keys, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        RaiseError("tun-to-lan-process", _tunIp, remote, ex);
+                    }
+                }
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                RaiseError("tun-receive", _tunIp, null, ex);
             }
             finally
             {
@@ -339,10 +408,24 @@ namespace linker.discovery
 
                     if (_protocol.Type == DiscoveryProtocolType.Multicast && !_receiveLanResponsesOnForwardSockets)
                     {
-                        socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface, lan.MulticastInterfaceBytes);
+                        // _socket 是共享的，MulticastInterface 是 socket 级选项；
+                        // 多网卡并发发送时必须串行设置，否则可能从错误的网卡发出。
+                        await _lanSendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                        try
+                        {
+                            socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface, lan.MulticastInterfaceBytes);
+                            await socket.SendToAsync(packet, SocketFlags.None, lan.Target, cancellationToken).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            _lanSendGate.Release();
+                        }
+                    }
+                    else
+                    {
+                        await socket.SendToAsync(packet, SocketFlags.None, lan.Target, cancellationToken).ConfigureAwait(false);
                     }
 
-                    await socket.SendToAsync(packet, SocketFlags.None, lan.Target, cancellationToken).ConfigureAwait(false);
                     RaisePacketTrace("tun-to-lan-send", lan.Address, remote, lan.Target, packet.Length, "forwarded TUN query to LAN");
                 }
                 catch (Exception ex) when (IsRecoverableSocketError(ex, cancellationToken))
