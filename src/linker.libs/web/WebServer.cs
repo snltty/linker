@@ -132,6 +132,21 @@ namespace linker.libs.web
             }
         }
 
+        private bool IsUnderRoot(string path)
+        {
+            string fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string fullPath = Path.GetFullPath(Path.Join(fullRoot, path));
+            if (fullPath.Length <= fullRoot.Length)
+            {
+                return false;
+            }
+            if (fullPath.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase) == false)
+            {
+                return false;
+            }
+            return fullPath[fullRoot.Length] == Path.DirectorySeparatorChar || fullPath[fullRoot.Length] == Path.AltDirectorySeparatorChar;
+        }
+
         private async Task HandleWeb(NetworkStream stream, string method, string queryPath)
         {
             string path = queryPath;
@@ -155,7 +170,7 @@ namespace linker.libs.web
                     found = memory.Length > 0;
                 }
                 //只能在 web 根目录内取文件，防止 ../ 或 url 编码穿越读走 configs
-                else
+                else if (IsUnderRoot(path))
                 {
                     memory = fileReader.Read(root, path, out last);
                     found = memory.Length > 0;
