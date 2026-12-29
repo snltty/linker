@@ -1,7 +1,11 @@
-﻿using System;
+﻿using linker.libs.extends;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace linker.libs.web
@@ -22,19 +26,26 @@ namespace linker.libs.web
         /// </summary>
         public void Start(int port, bool ipv6 = false)
         {
-            Task.Factory.StartNew(async () =>
+            Task.Factory.StartNew(() =>
             {
                 try
                 {
-                    HttpListener http = new HttpListener();
-                    http.IgnoreWriteExceptions = true;
-                    http.Prefixes.Add($"http://+:{port}/");
-                    http.Start();
+                    Socket listener = new Socket(AddressFamily.InterNetworkV6, SocketType.Stream, ProtocolType.Tcp);
+                    listener.IPv6Only(AddressFamily.InterNetworkV6, false);
+                    listener.Bind(new IPEndPoint(IPAddress.IPv6Any, port));
+                    listener.Listen(1024);
 
                     while (true)
                     {
-                        HttpListenerContext context = await http.GetContextAsync();
-                        _ = HandleWeb(context);
+                        Socket client = listener.Accept();
+                        try
+                        {
+                            client.NoDelay = true;
+                        }
+                        catch (Exception)
+                        {
+                        }
+                        _ = HandleClient(client);
                     }
                 }
                 catch (Exception ex)
@@ -59,61 +70,107 @@ namespace linker.libs.web
                 dic.TryAdd(controller.Path.ToLower(), controller);
             }
         }
-        private async Task HandleWeb(HttpListenerContext context)
+
+        /// <summary>
+        /// 自己解析 http 请求，不再依赖 http.sys（与 WebServer 同一套监听层）
+        /// </summary>
+        private async Task HandleClient(Socket client)
         {
-            HttpListenerRequest request = context.Request;
-            HttpListenerResponse response = context.Response;
             try
             {
-                response.Headers.Set("Server", Helper.GlobalString);
-                response.Headers.Set("Access-Control-Allow-Private-Network", "true");
-                response.Headers.Set("Access-Control-Allow-Origin", request.Headers["Origin"]);
-                response.Headers.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-                response.Headers.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
-                response.Headers.Set("Access-Control-Allow-Credentials", "true");
-                response.Headers.Set("Access-Control-Max-Age", "86400");
-
-                if (context.Request.HttpMethod == "OPTIONS")
+                NetworkStream stream = new NetworkStream(client, false);
+                byte[] buffer = new byte[16 * 1024];
+                int length = 0;
+                int headerEnd = -1;
+                while ((headerEnd = HttpRequestParser.FindHeaderEnd(buffer, length)) < 0)
                 {
-                    response.StatusCode = (int)HttpStatusCode.OK;
-                    response.Close();
+                    if (length >= buffer.Length)
+                    {
+                        break;
+                    }
+                    int read = await stream.ReadAsync(buffer.AsMemory(length), CancellationToken.None).ConfigureAwait(false);
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+                    length += read;
+                }
+                if (headerEnd < 0)
+                {
+                    client.SafeClose();
+                    return;
+                }
+                if (HttpRequestParser.TryParse(buffer, headerEnd, out HttpRequestInfo requestInfo) == false)
+                {
+                    client.SafeClose();
                     return;
                 }
 
-                try
+                Memory<byte> memory = Helper.EmptyArray;
+                bool found = false;
+                string contentType = "application/json";
+                if (requestInfo.Method != "OPTIONS")
                 {
-                    string path = request.Url.AbsolutePath.ToLower();
-                    string query = request.Url.Query;
-                    //默认页面
-                    if (path == "/") path = "online.json";
-
-                    if (dic.TryGetValue(path, out IWebApiController controller))
+                    try
                     {
-                        Memory<byte> memory = await controller.Handle(query);
-                        response.ContentLength64 = memory.Length;
-                        response.ContentType = "application/json";
-                        await response.OutputStream.WriteAsync(memory);
-                        await response.OutputStream.FlushAsync();
-                        response.OutputStream.Close();
+                        string path = requestInfo.Path;
+                        int index = path.IndexOf('?');
+                        string query = index >= 0 ? path.Substring(index) : string.Empty;
+                        if (index >= 0)
+                        {
+                            path = path.Substring(0, index);
+                        }
+                        //默认页面
+                        path = path.ToLower();
+                        if (path == "/") path = "online.json";
 
-                        controller.Free();
+                        if (dic.TryGetValue(path, out IWebApiController controller))
+                        {
+                            memory = await controller.Handle(query).ConfigureAwait(false);
+                            found = true;
+                            controller.Free();
+                        }
                     }
-                    else
+                    catch (Exception)
                     {
-                        response.StatusCode = (int)HttpStatusCode.NotFound;
+                        memory = Helper.EmptyArray;
+                        found = false;
                     }
                 }
-                catch (Exception)
+
+                StringBuilder sb = new StringBuilder(512);
+                sb.Append(found ? "HTTP/1.1 200 OK" : (requestInfo.Method == "OPTIONS" ? "HTTP/1.1 200 OK" : "HTTP/1.1 404 Not Found")).Append("\r\n");
+                sb.Append($"Server: {Helper.GlobalString}\r\n");
+                sb.Append("Access-Control-Allow-Private-Network: true\r\n");
+                if (requestInfo.TryGetHeader("Origin", out string origin))
                 {
-                    response.StatusCode = (int)HttpStatusCode.NotFound;
+                    sb.Append($"Access-Control-Allow-Origin: {origin}\r\n");
                 }
+                sb.Append("Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n");
+                sb.Append("Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With\r\n");
+                sb.Append("Access-Control-Allow-Credentials: true\r\n");
+                sb.Append("Access-Control-Max-Age: 86400\r\n");
+                if (found)
+                {
+                    sb.Append($"Content-Type: {contentType}\r\n");
+                }
+                sb.Append($"Content-Length: {memory.Length}\r\n");
+                sb.Append("Connection: close\r\n");
+                sb.Append("\r\n");
+                await stream.WriteAsync(sb.ToString().ToBytes()).ConfigureAwait(false);
+
+                if (memory.Length > 0 && requestInfo.Method != "HEAD")
+                {
+                    await stream.WriteAsync(memory).ConfigureAwait(false);
+                }
+                await stream.FlushAsync().ConfigureAwait(false);
+
+                client.SafeClose();
             }
             catch (Exception)
             {
-                response.StatusCode = (int)HttpStatusCode.NotFound;
+                client.SafeClose();
             }
-
-            response.Close();
         }
 
     }
