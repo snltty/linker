@@ -4,7 +4,9 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Security.Cryptography;
 using System.Reflection;
 using System.Text;
 using System.Threading;
@@ -34,33 +36,26 @@ namespace linker.libs.web
         {
             this.root = root;
             this.password = password;
-            Task.Factory.StartNew(async () =>
+            Task.Factory.StartNew(() =>
             {
                 try
                 {
-                    HttpListener http = new HttpListener();
-                    http.IgnoreWriteExceptions = true;
-                    http.Prefixes.Add($"http://+:{port}/");
-                    http.Start();
+                    Socket listener = new Socket(AddressFamily.InterNetworkV6, SocketType.Stream, ProtocolType.Tcp);
+                    listener.IPv6Only(AddressFamily.InterNetworkV6, false);
+                    listener.Bind(new IPEndPoint(IPAddress.IPv6Any, port));
+                    listener.Listen(1024);
 
                     while (true)
                     {
+                        Socket client = listener.Accept();
                         try
                         {
-                            HttpListenerContext context = await http.GetContextAsync();
-                            if (context.Request.IsWebSocketRequest)
-                            {
-                                HttpListenerWebSocketContext wsContext = await context.AcceptWebSocketAsync(null);
-                                _ = HandleWs(wsContext.WebSocket);
-                            }
-                            else
-                            {
-                                _ = HandleWeb(context);
-                            }
+                            client.NoDelay = true;
                         }
                         catch (Exception)
                         {
                         }
+                        _ = HandleClient(client);
                     }
                 }
                 catch (Exception ex)
@@ -70,62 +65,133 @@ namespace linker.libs.web
             }, TaskCreationOptions.LongRunning);
         }
 
-        private async Task HandleWeb(HttpListenerContext context)
+        /// <summary>
+        /// 自己解析 http 请求，不再依赖 http.sys（win7 的 http.sys 不支持 websocket 升级）
+        /// </summary>
+        private async Task HandleClient(Socket client)
         {
-            HttpListenerRequest request = context.Request;
-            HttpListenerResponse response = context.Response;
             try
             {
-                response.Headers.Set("Server", Helper.GlobalString);
-
-                string path = request.Url.AbsolutePath;
-                //默认页面
-                if (path == "/") path = "index.html";
-
-                Memory<byte> memory = Helper.EmptyArray;
-                DateTime last = DateTime.Now;
-                try
+                NetworkStream stream = new NetworkStream(client, false);
+                byte[] buffer = new byte[16 * 1024];
+                int length = 0;
+                int headerEnd = -1;
+                while ((headerEnd = HttpRequestParser.FindHeaderEnd(buffer, length)) < 0)
                 {
-                    if (specialPath.TryGetValue(path, out Func<string> func))
+                    if (length >= buffer.Length)
                     {
-                        memory = func().ToBytes();
+                        break;
                     }
-                    else
+                    int read = await stream.ReadAsync(buffer.AsMemory(length), CancellationToken.None).ConfigureAwait(false);
+                    if (read <= 0)
                     {
-                        memory = fileReader.Read(root, path, out last);
+                        break;
                     }
-                    if (memory.Length > 0)
-                    {
-                        response.ContentLength64 = memory.Length;
-                        response.ContentType = GetContentType(path);
-                        if (OperatingSystem.IsAndroid())
-                        {
-                            response.Headers.Set("Last-Modified", last.ToString("yyyy-MM-dd HH:mm:ss"));
-                        }
-                        else
-                        {
-                            response.Headers.Set("Last-Modified", last.ToString());
-                        }
-                        await response.OutputStream.WriteAsync(memory);
-                        await response.OutputStream.FlushAsync();
-                        response.OutputStream.Close();
-                    }
-                    else
-                    {
-                        response.StatusCode = (int)HttpStatusCode.NotFound;
-                    }
+                    length += read;
                 }
-                catch (Exception)
+                if (headerEnd < 0)
                 {
-                    response.StatusCode = (int)HttpStatusCode.NotFound;
+                    client.SafeClose();
+                    return;
+                }
+
+                if (HttpRequestParser.TryParse(buffer, headerEnd, out HttpRequestInfo requestInfo) == false)
+                {
+                    client.SafeClose();
+                    return;
+                }
+                string method = requestInfo.Method;
+                string queryPath = requestInfo.Path;
+
+                //websocket 升级
+                if (requestInfo.IsWebSocketRequest)
+                {
+                    requestInfo.TryGetHeader("Sec-WebSocket-Key", out string key);
+                    string response = $"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {HttpRequestParser.GetAcceptKey(key)}\r\n\r\n";
+                    await stream.WriteAsync(response.ToBytes()).ConfigureAwait(false);
+                    await stream.FlushAsync().ConfigureAwait(false);
+
+                    TcpWebSocket websocket = new TcpWebSocket(client, buffer, headerEnd + 4, length - headerEnd - 4);
+                    try
+                    {
+                        await HandleWs(websocket).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        websocket.Dispose();
+                    }
+                    return;
+                }
+
+                await HandleWeb(stream, method, queryPath).ConfigureAwait(false);
+                client.SafeClose();
+            }
+            catch (Exception)
+            {
+                client.SafeClose();
+            }
+        }
+
+        private async Task HandleWeb(NetworkStream stream, string method, string queryPath)
+        {
+            string path = queryPath;
+            int index = path.IndexOf('?');
+            if (index >= 0)
+            {
+                path = path.Substring(0, index);
+            }
+            path = Uri.UnescapeDataString(path);
+            //默认页面
+            if (path == "/") path = "index.html";
+
+            Memory<byte> memory = Helper.EmptyArray;
+            DateTime last = DateTime.Now;
+            bool found = false;
+            try
+            {
+                if (specialPath.TryGetValue(path, out Func<string> func))
+                {
+                    memory = func().ToBytes();
+                    found = memory.Length > 0;
+                }
+                //只能在 web 根目录内取文件，防止 ../ 或 url 编码穿越读走 configs
+                else
+                {
+                    memory = fileReader.Read(root, path, out last);
+                    found = memory.Length > 0;
                 }
             }
             catch (Exception)
             {
-                response.StatusCode = (int)HttpStatusCode.NotFound;
+                memory = Helper.EmptyArray;
+                found = false;
             }
 
-            response.Close();
+            StringBuilder sb = new StringBuilder(256);
+            sb.Append(found ? "HTTP/1.1 200 OK" : "HTTP/1.1 404 Not Found").Append("\r\n");
+            sb.Append($"Server: {Helper.GlobalString}\r\n");
+            if (found)
+            {
+                sb.Append($"Content-Type: {GetContentType(path)}\r\n");
+                if (OperatingSystem.IsAndroid())
+                {
+                    sb.Append($"Last-Modified: {last:yyyy-MM-dd HH:mm:ss}\r\n");
+                }
+                else
+                {
+                    sb.Append($"Last-Modified: {last}\r\n");
+                }
+            }
+            sb.Append($"Content-Length: {memory.Length}\r\n");
+            sb.Append("Connection: close\r\n");
+            sb.Append("\r\n");
+            await stream.WriteAsync(sb.ToString().ToBytes()).ConfigureAwait(false);
+
+            if (method != "HEAD" && memory.Length > 0)
+            {
+                await stream.WriteAsync(memory).ConfigureAwait(false);
+            }
+            await stream.FlushAsync().ConfigureAwait(false);
         }
         private Dictionary<string, Func<string>> specialPath = new Dictionary<string, Func<string>>
         {
